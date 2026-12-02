@@ -61,6 +61,24 @@ sudo ./dist/gdvb-sockets -o sockets.html
 ./gdvb-sockets-graph | ./gdvb-scrub | ./gdvb-render > safe.html
 ```
 
+## Model validation
+
+`gdvb-render` and generated bundles check model integrity before rendering. Diagnostics go to stderr; stdout remains the HTML stream. By default, structural errors (such as dangling endpoints or duplicate node IDs) and warnings (such as undeclared classes) are reported but rendering is still attempted. Invalid JSON or a missing graph envelope is fatal.
+
+- `--lint`: validate without writing HTML; exit 0 on success (including warnings), 1 on model errors.
+- `--strict`: reject errors and warnings, whether rendering or linting.
+- `--lint --verbose`: additionally report self-loops, orphan nodes, and counts from the model.
+
+```bash
+./gdvb-render model.json --lint --strict
+./gdvb-dirtree-graph . | ./gdvb-render --lint --verbose
+./dist/gdvb-dirtree . --lint --strict
+```
+
+Node IDs and edge endpoints must be nonempty strings. Node/edge catalogs are optional; colorless catalog entries are valid, as are unused declared classes. Undeclared element classes are warnings. Selector checks cover simple class selectors (including compound classes and comma-separated alternatives) in traversals and force presets, not the full Cytoscape selector language or raw style rules.
+
+Run the focused tests with `python3 -m unittest discover -s tests -v`. Regenerate the ignored distribution bundles with `just bundle-all`.
+
 ## Exploring the graph
 
 Once open, a graph self-organizes with a live force simulation, then:
@@ -81,10 +99,10 @@ A graph is a **snapshot**, not a live monitor — re-run the generator to refres
 
 - **The model is the seam.** A generator's whole contract is the JSON shape `{meta, node_classes, edge_classes, style, edge_key, traversals, force_structures, nodes, edges}` — only `nodes`/`edges` are required, so `gdvb-render` doubles as a viewer for *any* directed graph (`{"nodes":[...],"edges":[...]}`), and a new generator needs zero knowledge of the viewer's internals.
 - **Styling is layered**: a domain-agnostic base (baked into the viewer) + generated per-class colors (from `node_classes`/`edge_classes` — the single source for both the legend swatch and the element color) + an optional snapshot `style` (a raw [Cytoscape stylesheet](https://js.cytoscape.org/#style)) + viewer-owned interaction states (selection, pin, trace), applied in that order.
-- **Generator conventions (C1–C4)**, required for a generator to be pipeable and bundleable: a top-level `main()` that writes the model JSON to stdout and returns on success (C1); no `-o`/`--out` flag, reserved for the bundle's HTML output (C2); no top-level name `Viewer` (C3); errors via `SystemExit` (C4). `just bundle` lints these and refuses a generator that violates them.
+- **Generator conventions (C1–C4)**, required for a generator to be pipeable and bundleable: a top-level `main()` that writes the model JSON to stdout and returns on success (C1); no `-o`/`--out`, `--lint`, `--strict`, or `--verbose` flags, reserved for the bundle (C2); no top-level name `Viewer` (C3); errors via `SystemExit` (C4). `just bundle` lints these and refuses a generator that violates them.
 - **Naming**: lowercase kebab-case, no `.py` extension. Generators are `{subject}-graph`; the viewer is `gdvb-render`. `gdvb-scrub` (a filter, not a generator) and `gdvb-lsp-graph` (a shared LSP client, see below) are the two scripts that don't fit that pattern.
 - **`gdvb-lsp-graph` is a client, not a generator.** LSP only specifies the JSON-RPC protocol, not a transport or how to launch a server with the right flags — so `gdvb-lsp-graph` never spawns one; it just connects to a socket (`--connect`). `gdvb-clangd-lsp-graph`/`gdvb-pyright-lsp-graph` are the actual generators: each spawns its server, bridges its stdio to a fresh Unix domain socket, and calls `gdvb-lsp-graph --connect` pointed at it. Adding a new language/server is a third small wrapper in this same shape.
-- **Bundling mechanics**: `just bundle` cats the viewer (all under one `class Viewer`) + the generator + a small glue tail (`bundle_main.py`) into one file. At runtime the glue calls the generator's `main()`, captures the model JSON it writes to stdout, and hands it to `Viewer.emit_html` — so a bundle accepts all of the generator's own flags plus a bundle-provided `-o NAME`.
+- **Bundling mechanics**: `just bundle` cats the viewer (all under one `class Viewer`) + the generator + a small glue tail (`bundle_main.py`) into one file. At runtime the glue calls the generator's `main()`, captures the model JSON it writes to stdout, and hands it to `Viewer.emit_html` — so a bundle accepts all of the generator's own flags plus bundle-provided `-o NAME`, `--lint`, `--strict`, and `--verbose`.
 - **No external tools, nothing new.** Reads `/proc` directly (no `ss`/`lsof` dependency); uses only long-stable `/proc` interfaces (no eBPF, no cgroup v2); Python 3.6+ stdlib only.
 
 ## License
