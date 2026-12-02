@@ -22,8 +22,8 @@ bundle gen out="":
     if grep -qE '^class Viewer\b|^Viewer *=' "$gen"; then
       echo "bundle: $gen defines top-level \`Viewer\`, reserved for the renderer namespace (C3). See README 'Generator conventions'." >&2; exit 1
     fi
-    if grep -qE '"-o"|"--out"' "$gen"; then
-      echo "bundle: $gen defines -o/--out, reserved by the bundle for HTML output (C2)." >&2; exit 1
+    if grep -qE '"(-o|--out|--lint|--strict|--verbose)"' "$gen"; then
+      echo "bundle: $gen defines a reserved bundle option (-o/--out, --lint, --strict, --verbose; C2)." >&2; exit 1
     fi
     mkdir -p "$(dirname "$out")"
     {

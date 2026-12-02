@@ -141,6 +141,178 @@ class Viewer:
         log("  (snapshot only - re-run to refresh.)")
 
     # ---------------------------------------------------------------------------
+    # Model integrity (shared by standalone rendering and bundles)
+    # ---------------------------------------------------------------------------
+    @staticmethod
+    def is_graph(model):
+        return isinstance(model, dict) and all(
+            isinstance(model.get(k), list) for k in ("nodes", "edges")
+        )
+
+    @staticmethod
+    def lint(model):
+        """Return (errors, warnings, info) without mutating the model or doing I/O."""
+        import re
+        from collections import Counter
+
+        errors, warnings, info = [], [], []
+        if not Viewer.is_graph(model):
+            errors.append("not a graph (need a JSON object with nodes and edges arrays)")
+            return errors, warnings, info
+
+        def records(container, key, path):
+            values = container.get(key, [])
+            if not isinstance(values, list):
+                errors.append("%s must be an array" % path)
+                return
+            for i, value in enumerate(values):
+                if not isinstance(value, dict):
+                    errors.append("%s[%d] must be an object" % (path, i))
+                else:
+                    yield i, value
+
+        def valid_id(value):
+            return isinstance(value, str) and bool(value)
+
+        def duplicates(counts, kind, diagnostics):
+            for name, count in counts.items():
+                if count > 1:
+                    diagnostics.append("duplicate %s id: %s (%d)" % (kind, name, count))
+
+        declared, tallies = {}, {}
+        for kind in ("node", "edge"):
+            key = kind + "_classes"
+            counts = Counter()
+            for i, entry in records(model, key, key):
+                name = entry.get("id")
+                if not valid_id(name):
+                    warnings.append("%s[%d] missing or invalid id" % (key, i))
+                else:
+                    counts[name] += 1
+                if "hidden" in entry and not isinstance(entry["hidden"], bool):
+                    warnings.append("%s[%d] hidden must be boolean" % (key, i))
+                # Colorless classes are intentional modifiers/source-colored classes.
+            duplicates(counts, kind + " class", warnings)
+            declared[kind] = set(counts)
+            tallies[kind] = Counter()
+
+        def count_classes(element, kind, path):
+            classes = element.get("classes", [])
+            if classes is None:
+                return
+            if not isinstance(classes, list) or not all(valid_id(c) for c in classes):
+                errors.append("%s.classes must be an array of nonempty strings" % path)
+                return
+            tallies[kind].update(list(dict.fromkeys(classes)))
+
+        node_counts = Counter()
+        for i, node in records(model, "nodes", "nodes"):
+            path = "nodes[%d]" % i
+            name = node.get("id")
+            if not valid_id(name):
+                errors.append("%s missing or invalid id" % path)
+            else:
+                node_counts[name] += 1
+            count_classes(node, "node", path)
+        duplicates(node_counts, "node", errors)
+        node_ids = set(node_counts)
+        incident = set()
+        loops = []
+        for i, edge in records(model, "edges", "edges"):
+            path = "edges[%d] (e%d)" % (i, i)
+            for endpoint in ("source", "target"):
+                name = edge.get(endpoint)
+                if not valid_id(name):
+                    errors.append("%s missing or invalid %s" % (path, endpoint))
+                elif name not in node_ids:
+                    errors.append(
+                        "%s %s references unknown node id: %s" % (path, endpoint, name)
+                    )
+                else:
+                    incident.add(name)
+            source, target = edge.get("source"), edge.get("target")
+            if valid_id(source) and source == target:
+                loops.append("%s: %s" % (path, source))
+            count_classes(edge, "edge", path)
+
+        for kind, counts in tallies.items():
+            unknown = [name for name in counts if name not in declared[kind]]
+            if unknown:
+                warnings.append("undeclared %s classes: %s" % (kind, ", ".join(unknown)))
+
+        # Deliberately recognize only simple class selectors, including compound
+        # classes and comma-separated alternatives. Do not pretend to parse the
+        # full Cytoscape grammar (attributes, relationships, escapes, etc.).
+        simple = re.compile(r"(?:node|edge)?(?:\.[A-Za-z0-9_-]+)+\Z")
+
+        def check_selector(selector, kind, path):
+            if not isinstance(selector, str):
+                return
+            # A comma inside a quoted attribute is not a selector separator.
+            # Skip the entire expression if any alternative is not simple.
+            parts = [part.strip() for part in selector.split(",")]
+            if not all(simple.fullmatch(part) for part in parts):
+                return
+            for part in parts:
+                prefix, *classes = part.split(".")
+                if prefix and prefix != kind:
+                    continue
+                for name in classes:
+                    if name not in declared[kind]:
+                        warnings.append(
+                            "%s selector %r references undeclared %s class: %s"
+                            % (path, selector, kind, name)
+                        )
+
+        for i, tool in records(model, "traversals", "traversals"):
+            path = "traversals[%d] (%s)" % (i, tool.get("id", "?"))
+            for j, rule in records(tool, "rules", path + ".rules"):
+                for field, kind in (("edge", "edge"), ("source", "node"), ("target", "node")):
+                    check_selector(
+                        rule.get(field), kind, "%s.rules[%d].%s" % (path, j, field)
+                    )
+        for i, preset in records(model, "force_structures", "force_structures"):
+            check_selector(
+                preset.get("emphasize"),
+                "edge",
+                "force_structures[%d] (%s).emphasize" % (i, preset.get("id", "?")),
+            )
+
+        info.append("%d nodes, %d edges" % (len(model["nodes"]), len(model["edges"])))
+        info.append("%d self-loop edges" % len(loops))
+        info.extend("self-loop: " + loop for loop in loops)
+        orphans = [name for name in node_counts if name not in incident]
+        info.append("%d orphan nodes" % len(orphans))
+        info.extend("orphan node: " + name for name in orphans)
+        for kind, counts in tallies.items():
+            for name, count in counts.items():
+                info.append("%s class %s: %d" % (kind, name, count))
+        return errors, warnings, info
+
+    @staticmethod
+    def check_model(model, source, lint=False, strict=False, verbose=False):
+        """Report diagnostics; return whether to render, or exit on rejection."""
+        errors, warnings, info = Viewer.lint(model)
+        if lint or errors or warnings:
+            print("gdvb-lint: %s" % source, file=sys.stderr)
+            for severity, messages in (
+                ("ERROR", errors),
+                ("WARN", warnings),
+                ("INFO", info if lint and verbose else []),
+            ):
+                for message in messages:
+                    print("  %s  %s" % (severity, message), file=sys.stderr)
+            print("  %d errors, %d warnings" % (len(errors), len(warnings)), file=sys.stderr)
+        if lint or strict:
+            if errors or (strict and warnings):
+                raise SystemExit(1)
+            return not lint
+        # Preserve the existing fatal error for an invalid model envelope.
+        if not Viewer.is_graph(model):
+            raise SystemExit(2)
+        return True
+
+    # ---------------------------------------------------------------------------
     # render: existing snapshot JSON -> html (polls nothing)
     # ---------------------------------------------------------------------------
     @staticmethod
@@ -165,15 +337,10 @@ class Viewer:
         except json.JSONDecodeError as e:
             ap.error("%s is not valid JSON: %s" % (src_label, e))
 
-        # Only nodes + edges are required, so render works for any directed graph
-        # (a gdvb capture, or a hand-made one with no types/meta/style).
-        if not isinstance(model, dict) or not all(
-            isinstance(model.get(k), list) for k in ("nodes", "edges")
+        if not Viewer.check_model(
+            model, src_label, lint=args.lint, strict=args.strict, verbose=args.verbose
         ):
-            ap.error(
-                "%s is not a graph (need a JSON object with `nodes` and `edges` arrays)"
-                % src_label
-            )
+            return
 
         # render is a filter: HTML to stdout by default, -o to save to a file.
         if args.out is None:
@@ -228,6 +395,9 @@ class Viewer:
             metavar="NAME",
             help="write HTML to NAME.html instead of stdout ('-' = stdout)",
         )
+        ap.add_argument("--lint", action="store_true", help="validate without rendering")
+        ap.add_argument("--strict", action="store_true", help="reject errors and warnings")
+        ap.add_argument("--verbose", action="store_true", help="include info with --lint")
         args = ap.parse_args()
         Viewer.do_render(args, ap)
 

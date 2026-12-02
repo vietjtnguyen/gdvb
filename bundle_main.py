@@ -12,25 +12,28 @@
 #
 # This works for ANY generator that follows the conventions (see README,
 # "Generator conventions"): a top-level `main()` that dumps the model as JSON to
-# stdout and returns on success; no `-o`/`--out` flag (reserved here for HTML
-# output); and no top-level name `Viewer`.
+# stdout and returns on success; no bundle-owned flags (-o/--out, --lint,
+# --strict, --verbose); and no top-level name `Viewer`.
 import io
 import contextlib
 
 
 def _bundle_main():
+    # Consume only bundle-owned options; forward the rest to the generator.
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("-o", "--out", metavar="NAME", help="write HTML to NAME.html")
+    parser.add_argument("--lint", action="store_true", help="validate without rendering")
+    parser.add_argument("--strict", action="store_true", help="reject errors and warnings")
+    parser.add_argument("--verbose", action="store_true", help="include info with --lint")
     argv = sys.argv[1:]
-    # Pull out -o/--out ourselves (the generator's parser doesn't know it); the
-    # rest (its own flags, -h/--help) is left to the generator's main()
-    # unchanged, so the bundle never duplicates or drifts from those flags.
-    out_arg = None
-    for flag in ("-o", "--out"):
-        if flag in argv:
-            i = argv.index(flag)
-            if i + 1 < len(argv):
-                out_arg = argv[i + 1]
-                del argv[i : i + 2]
-            break
+    # Preserve the generator's -- delimiter and all arguments following it.
+    end = argv.index("--") if "--" in argv else len(argv)
+    options, rest = parser.parse_known_args(argv[:end])
+    help_requested = any(flag in rest for flag in ("-h", "--help"))
+    argv = rest + argv[end:]
+    out_arg = options.out
 
     # Run the generator's main(), capturing the model JSON it writes to stdout.
     # Its one-line summary still goes to stderr (informative; stdout stays the
@@ -54,9 +57,23 @@ def _bundle_main():
 
     if exit_code is not None:
         sys.stdout.write(buf.getvalue())
+        if exit_code == 0 and help_requested:
+            print("\nBundle options:")
+            parser.print_help()
         sys.exit(exit_code)
 
-    model = json.loads(buf.getvalue())
+    try:
+        model = json.loads(buf.getvalue())
+    except json.JSONDecodeError as e:
+        parser.error("generator did not emit valid JSON: %s" % e)
+    if not Viewer.check_model(
+        model,
+        "<generator>",
+        lint=options.lint,
+        strict=options.strict,
+        verbose=options.verbose,
+    ):
+        return
     html = Viewer.emit_html(model)
     if out_arg is None:
         sys.stdout.write(html)
